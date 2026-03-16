@@ -1,36 +1,41 @@
-use std::path::Path;
-use tree_sitter::{Parser, WasmStore};
-use tree_sitter::wasmtime::Engine;
+//! EMX Outline - Tree-sitter based outline extraction tool
+//!
+//! Uses wasm-based tree-sitter parsers loaded via wasmtime.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("emx-outline - tree-sitter markdown parser demo");
-    println!("=========================================");
+mod parser_registry;
 
-    // 创建 wasmtime engine
-    let engine = Engine::default();
+use parser_registry::{ParserRegistry, ParserError, ParserInfo};
 
-    // 创建 WasmStore
-    let mut wasm_store = WasmStore::new(&engine)?;
-    println!("Created WasmStore");
+fn main() -> Result<(), ParserError> {
+    println!("emx-outline - tree-sitter parser registry demo");
+    println!("===========================================");
 
-    // 加载 markdown parser wasm
-    let md_wasm_path = Path::new("../tree-sitter-markdown/tree-sitter-markdown.wasm");
-    let md_wasm_bytes = std::fs::read(md_wasm_path)?;
-    let md_language = wasm_store.load_language("markdown", &md_wasm_bytes)?;
-    println!("Loaded markdown language: {:?}", md_language);
-    println!("Is markdown a wasm language? {}", md_language.is_wasm());
+    // Create parser registry
+    let mut registry = ParserRegistry::new()?;
 
-    // 创建 Parser 并设置 wasm store
-    let mut parser = Parser::new();
-    parser.set_wasm_store(wasm_store)?;
-    println!("Set wasm store on parser");
+    println!("Parser path: {:?}", registry.parser_path());
 
-    // 设置语言为 markdown
-    parser.set_language(&md_language)?;
-    println!("Set markdown language on parser");
+    // List discovered parsers
+    println!("\nDiscovered parsers:");
+    for info in registry.list_parsers() {
+        print_parser_info(info);
+    }
 
-    // 解析示例 markdown 文本
-    let source_code = r#"
+    // Show extension mapping
+    println!("\nExtension mapping:");
+    for (ext, parser) in registry.extension_map() {
+        println!("  {} -> {}", ext, parser);
+    }
+
+    // Try to load markdown parser - clone the name to avoid borrow issues
+    if let Some(parser_name) = registry.get_parser_for_extension(".md") {
+        let parser_name = parser_name.clone();
+        println!("\nLoading parser for .md: {}", parser_name);
+
+        let mut parser = registry.create_parser(&parser_name)?;
+
+        // Parse sample markdown
+        let source = r#"
 # Hello World
 
 This is a **markdown** document.
@@ -39,29 +44,26 @@ This is a **markdown** document.
 
 - Item 1
 - Item 2
-- Item 3
-
-```rust
-fn main() {
-    println!("Hello");
-}
-```
-
-[link](https://example.com)
-```
 "#;
 
-    let tree = parser.parse(source_code, None);
-    let Some(tree) = tree else {
-        return Err("Parse returned None".into());
-    };
+        let tree = parser.parse(source, None).ok_or_else(|| {
+            ParserError::ParserNotFound("Failed to parse".to_string())
+        })?;
 
-    // 打印解析树的根节点
-    let root = tree.root_node();
-    println!("\n=== Parse Tree ===");
-    print_node(&root, source_code, 0);
+        println!("\n=== Parse Tree ===");
+        print_node(&tree.root_node(), source, 0);
+    } else {
+        println!("\nNo parser registered for .md extension");
+    }
 
     Ok(())
+}
+
+fn print_parser_info(info: &ParserInfo) {
+    println!("- {}:", info.name);
+    println!("  Extensions: {:?}", info.extensions);
+    println!("  Sub parsers: {:?}", info.sub_parsers.keys().collect::<Vec<_>>());
+    println!("  Path: {:?}", info.path);
 }
 
 fn print_node(node: &tree_sitter::Node, source: &str, indent: usize) {
@@ -70,18 +72,15 @@ fn print_node(node: &tree_sitter::Node, source: &str, indent: usize) {
     let start = node.start_position();
     let end = node.end_position();
 
-    // 如果是命名节点，打印节点信息
     if node.is_named() {
         println!("{}{} [{},{}]-[{},{}]", indent_str, kind, start.row, start.column, end.row, end.column);
 
-        // 递归打印子节点
-        let mut tree_cursor = node.walk();
-        let mut cursor = node.children(&mut tree_cursor);
-        while let Some(child) = cursor.next() {
+        let mut cursor = node.walk();
+        let mut children = node.children(&mut cursor);
+        while let Some(child) = children.next() {
             print_node(&child, source, indent + 1);
         }
     } else {
-        // 匿名节点（如标点符号）
         let text = node.utf8_text(source.as_bytes()).unwrap_or("?");
         println!("{}{} '{}' [{},{}]", indent_str, kind, text, start.row, start.column);
     }
