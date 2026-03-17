@@ -247,6 +247,8 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 name = "emx-outline"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tree-sitter",
 ]
 

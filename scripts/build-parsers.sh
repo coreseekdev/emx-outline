@@ -6,9 +6,12 @@
 # Automatically clones tree-sitter grammars and builds WASM parsers
 #
 # Usage:
-#   ./scripts/build-parsers.sh
-#   ./scripts/build-parsers.sh markdown
-#   ./scripts/build-parsers.sh -l python,javascript,typescript
+#   ./scripts/build-parsers.sh fetch              # Fetch all parser sources
+#   ./scripts/build-parsers.sh fetch markdown     # Fetch specific parser
+#   ./scripts/build-parsers.sh build              # Build all fetched parsers
+#   ./scripts/build-parsers.sh build markdown     # Build specific parser
+#   ./scripts/build-parsers.sh clean              # Remove all fetched sources
+#   ./scripts/build-parsers.sh                    # Fetch + Build (legacy mode)
 #
 # Prerequisites:
 #   - tree-sitter CLI: cargo install tree-sitter-cli
@@ -34,18 +37,20 @@ BLUE='\033[1;34m'
 NC='\033[0m'
 
 # Parser definitions:
-# Format: "name|repo_url|extensions|>embedded_sub_parsers"
+# Format: "name|repo_url|extensions|>embedded_sub_parsers|@branch"
 #
 # - name: Language name (used as output directory)
 # - repo_url: GitHub repository URL (same URL = shared clone)
 # - extensions: Comma-separated file extensions
 # - embedded_sub_parsers: ">" prefix = embedded parser for text blocks
+# - branch: "@branch_name" suffix = checkout specific branch (default: main branch)
 #
 # Examples:
 #   "python|https://github.com/tree-sitter/tree-sitter-python|.py|"           # Simple
 #   "markdown|https://github.com/tree-sitter-grammars/tree-sitter-markdown|.md|>inline"  # With embedded
 #   "typescript|https://github.com/tree-sitter/tree-sitter-typescript|.ts|"   # Multi-lang repo
 #   "tsx|https://github.com/tree-sitter/tree-sitter-typescript|.tsx|"         # Shares clone with typescript
+#   "sql|https://github.com/DerekStride/tree-sitter-sql|.sql||@gh-pages"      # Specific branch
 
 declare -a PARSERS
 
@@ -74,11 +79,11 @@ PARSERS=(
     "swift|https://github.com/tree-sitter/tree-sitter-swift|.swift|"
     "kotlin|https://github.com/tree-sitter-grammars/tree-sitter-kotlin|.kt,.kts|"
     "scala|https://github.com/tree-sitter/tree-sitter-scala|.scala,.sc|"
-    "yaml|https://github.com/tree-sitter/tree-sitter-yaml|.yaml,.yml|"
+    "yaml|https://github.com/tree-sitter-grammars/tree-sitter-yaml|.yaml,.yml|"
 
     # P3 - Additional Languages
     "bash|https://github.com/tree-sitter/tree-sitter-bash|.sh,.bash,.zsh|"
-    "sql|https://github.com/tree-sitter/tree-sitter-sql|.sql|"
+    "sql|https://github.com/DerekStride/tree-sitter-sql|.sql||@gh-pages"
     "lua|https://github.com/tree-sitter-grammars/tree-sitter-lua|.lua|"
     "toml|https://github.com/tree-sitter-grammars/tree-sitter-toml|.toml|"
     "hcl|https://github.com/tree-sitter-grammars/tree-sitter-hcl|.tf,.hcl|"
@@ -88,20 +93,20 @@ PARSERS=(
     "ocaml_interface|https://github.com/tree-sitter/tree-sitter-ocaml|.mli|"
 
     # Other Languages
-    "elixir|https://github.com/tree-sitter-grammars/tree-sitter-elixir|.ex,.exs|"
-    "dockerfile|https://github.com/tree-sitter-grammars/tree-sitter-dockerfile|Dockerfile,dockerfile|"
+    "elixir|https://github.com/elixir-lang/tree-sitter-elixir|.ex,.exs|"
+    "dockerfile|https://github.com/camdencheek/tree-sitter-dockerfile|Dockerfile,dockerfile|"
     "make|https://github.com/tree-sitter-grammars/tree-sitter-make|Makefile,makefile,mk|"
-    "cmake|https://github.com/tree-sitter-grammars/tree-sitter-cmake|.cmake|"
-    "graphql|https://github.com/tree-sitter-grammars/tree-sitter-graphql|.graphql,.gql|"
-    "protobuf|https://github.com/tree-sitter-grammars/tree-sitter-protobuf|.proto|"
-    "regex|https://github.com/tree-sitter-grammars/tree-sitter-regex|.regex|"
+    "cmake|https://github.com/uyha/tree-sitter-cmake|.cmake|"
+    "graphql|https://github.com/dralletje/tree-sitter-graphql|.graphql,.gql|"
+    "protobuf|https://github.com/coder3101/tree-sitter-proto|.proto|"
+    "regex|https://github.com/tree-sitter/tree-sitter-regex|.regex|"
     "svelte|https://github.com/tree-sitter-grammars/tree-sitter-svelte|.svelte|"
     "vue|https://github.com/tree-sitter-grammars/tree-sitter-vue|.vue|"
-    "nix|https://github.com/tree-sitter-grammars/tree-sitter-nix|.nix|"
-    "solidity|https://github.com/tree-sitter-grammars/tree-sitter-solidity|.sol|"
-    "elm|https://github.com/tree-sitter-grammars/tree-sitter-elm|.elm|"
+    "nix|https://github.com/nix-community/tree-sitter-nix|.nix|"
+    "solidity|https://github.com/JoranHonig/tree-sitter-solidity|.sol|"
+    "elm|https://github.com/elm-tooling/tree-sitter-elm|.elm|"
     "zig|https://github.com/tree-sitter-grammars/tree-sitter-zig|.zig|"
-    "groovy|https://github.com/tree-sitter-grammars/tree-sitter-groovy|.groovy,.gradle|"
+    "groovy|https://github.com/murtaza64/tree-sitter-groovy|.groovy,.gradle|"
 )
 
 # Track cloned repos to avoid duplicate clones
@@ -132,35 +137,67 @@ get_clone_dir() {
     echo "$BUILD_DIR/$repo_name"
 }
 
-# Clone or update a repository (tracks already cloned repos)
-clone_repo() {
+# Fetch (clone) a repository without building
+# Idempotent: can be called multiple times, skips existing repos
+# Arguments: repo_url [branch]
+#   branch: optional, format "@branch_name"
+fetch_repo() {
+    local repo_url=$1
+    local branch=$2
+    local clone_dir=$(get_clone_dir "$repo_url")
+
+    # Check if already fetched in this session
+    if [ -n "${CLONED_REPOS[$repo_url]}" ]; then
+        log_info "Already fetched: $clone_dir"
+        return 0
+    fi
+
+    # Check if repo already exists
+    if [ -d "$clone_dir/.git" ]; then
+        log_success "Exists: $clone_dir"
+        CLONED_REPOS[$repo_url]="$clone_dir"
+        return 0
+    fi
+
+    # Determine clone command based on branch
+    local branch_arg=""
+    if [ -n "$branch" ]; then
+        # Remove @ prefix
+        branch="${branch#@}"
+        branch_arg="-b $branch"
+        log_info "Cloning $repo_url (branch: $branch) to $clone_dir"
+    else
+        log_info "Cloning $repo_url to $clone_dir"
+    fi
+
+    # Clone new repository
+    git clone --depth 1 $branch_arg "$repo_url" "$clone_dir" || {
+        log_error "Failed to clone $repo_url"
+        return 1
+    }
+
+    CLONED_REPOS[$repo_url]="$clone_dir"
+    log_success "Fetched: $clone_dir"
+    return 0
+}
+
+# Ensure repo exists (for build phase)
+ensure_repo() {
     local repo_url=$1
     local clone_dir=$(get_clone_dir "$repo_url")
 
-    # Check if already cloned in this session
     if [ -n "${CLONED_REPOS[$repo_url]}" ]; then
-        log_info "Using cached clone: $clone_dir"
         return 0
     fi
 
     if [ -d "$clone_dir/.git" ]; then
-        log_info "Updating existing repository: $clone_dir"
-        (cd "$clone_dir" && git pull --depth 1) || {
-            log_warning "Pull failed, re-cloning..."
-            rm -rf "$clone_dir"
-        }
+        CLONED_REPOS[$repo_url]="$clone_dir"
+        return 0
     fi
 
-    if [ ! -d "$clone_dir" ]; then
-        log_info "Cloning $repo_url to $clone_dir"
-        git clone --depth 1 "$repo_url" "$clone_dir" || {
-            log_error "Failed to clone $repo_url"
-            return 1
-        }
-    fi
-
-    CLONED_REPOS[$repo_url]="$clone_dir"
-    return 0
+    log_error "Repository not fetched: $clone_dir"
+    log_error "Run 'fetch' command first"
+    return 1
 }
 
 # Find grammar directory (some repos have grammar.js in subdirectories)
@@ -342,7 +379,7 @@ create_extension_files() {
     done
 }
 
-# Build a single parser
+# Build a single parser (requires repo to be fetched first)
 build_parser() {
     local name=$1
     local repo_url=$2
@@ -357,8 +394,8 @@ build_parser() {
     echo -e "${BLUE}Building parser: $name${NC}"
     echo -e "${BLUE}========================================${NC}"
 
-    # Step 1: Clone repository (shared if same URL)
-    clone_repo "$repo_url" || return 1
+    # Step 1: Ensure repository exists (must be fetched first)
+    ensure_repo "$repo_url" || return 1
 
     # Step 2: Build main parser
     local wasm_file
@@ -395,6 +432,33 @@ build_parser() {
     return 0
 }
 
+# Fetch a single parser's repository
+fetch_parser() {
+    local name=$1
+    local repo_url=$2
+    local branch=$3
+
+    echo ""
+    log_info "Fetching: $name"
+    fetch_repo "$repo_url" "$branch" || return 1
+    return 0
+}
+
+# Clean all fetched parser sources
+clean_parsers() {
+    log_info "Cleaning build directory: $BUILD_DIR"
+
+    if [ -d "$BUILD_DIR" ]; then
+        rm -rf "$BUILD_DIR"
+        log_success "Cleaned: $BUILD_DIR"
+    else
+        log_info "Build directory does not exist: $BUILD_DIR"
+    fi
+
+    # Clear the tracking array
+    CLONED_REPOS=()
+}
+
 # Show available parsers
 list_parsers() {
     echo "Available parsers:"
@@ -409,7 +473,18 @@ list_parsers() {
 
 # Main function
 main() {
+    local command=""
     local languages=()
+
+    # Parse command first
+    if [[ $# -gt 0 ]] && [[ ! "$1" =~ ^- ]]; then
+        case "$1" in
+            fetch|build|clean)
+                command="$1"
+                shift
+                ;;
+        esac
+    fi
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -439,27 +514,7 @@ main() {
                 exit 0
                 ;;
             -h|--help)
-                echo "EMX Outline Parser Builder"
-                echo ""
-                echo "Usage: $0 [options] [languages...]"
-                echo ""
-                echo "Options:"
-                echo "  -l, --languages <list>   Comma-separated list of languages"
-                echo "  -b, --build-dir <dir>    Build directory (default: build)"
-                echo "  -o, --output-dir <dir>   Output directory (default: parsers)"
-                echo "  -w, --wasi-sdk <path>    WASI SDK path"
-                echo "  -v, --verbose            Verbose output"
-                echo "  --list                   List available parsers"
-                echo "  -h, --help               Show this help"
-                echo ""
-                echo "Examples:"
-                echo "  $0                       # Build all parsers"
-                echo "  $0 markdown              # Build markdown parser only"
-                echo "  $0 -l python,javascript  # Build specific parsers"
-                echo ""
-                echo "Note: Parsers with same repo URL share a single clone."
-                echo ""
-                list_parsers
+                show_help
                 exit 0
                 ;;
             -*)
@@ -479,14 +534,141 @@ main() {
     mkdir -p "$OUTPUT_DIR"
 
     echo -e "${GREEN}EMX Outline Parser Builder${NC}"
+    echo "Command: ${command:-all (fetch+build)}"
     echo "Build directory: $BUILD_DIR"
     echo "Output directory: $OUTPUT_DIR"
-    echo "WASI SDK: $WASI_SDK_PATH"
+    if [ "$command" != "fetch" ]; then
+        echo "WASI SDK: $WASI_SDK_PATH"
+    fi
     echo ""
 
-    # Build parsers
+    # Handle commands
+    case "$command" in
+        clean)
+            clean_parsers
+            exit 0
+            ;;
+        fetch)
+            run_fetch "${languages[@]}"
+            ;;
+        build)
+            run_build "${languages[@]}"
+            ;;
+        "")
+            # Legacy mode: fetch + build
+            run_fetch "${languages[@]}" && run_build "${languages[@]}"
+            ;;
+    esac
+}
+
+show_help() {
+    echo "EMX Outline Parser Builder"
+    echo ""
+    echo "Usage: $0 <command> [options] [languages...]"
+    echo ""
+    echo "Commands:"
+    echo "  fetch     Clone parser repositories (idempotent, skips existing)"
+    echo "  build     Build WASM parsers from fetched repositories"
+    echo "  clean     Remove all fetched parser sources"
+    echo "  (none)    Fetch + Build (legacy mode)"
+    echo ""
+    echo "Options:"
+    echo "  -l, --languages <list>   Comma-separated list of languages"
+    echo "  -b, --build-dir <dir>    Build directory (default: build)"
+    echo "  -o, --output-dir <dir>   Output directory (default: parsers)"
+    echo "  -w, --wasi-sdk <path>    WASI SDK path"
+    echo "  -v, --verbose            Verbose output"
+    echo "  --list                   List available parsers"
+    echo "  -h, --help               Show this help"
+    echo ""
+    echo "Examples:"
+    echo "  $0 fetch                       # Fetch all parser sources"
+    echo "  $0 fetch markdown python       # Fetch specific parsers"
+    echo "  $0 build                       # Build all fetched parsers"
+    echo "  $0 build markdown              # Build specific parser"
+    echo "  $0 clean                       # Remove all fetched sources"
+    echo "  $0                             # Fetch + Build all"
+    echo "  $0 -l python,javascript        # Fetch + Build specific parsers"
+    echo ""
+    echo "Note: Parsers with same repo URL share a single clone."
+    echo ""
+    list_parsers
+}
+
+# Run fetch phase
+run_fetch() {
+    local languages=("$@")
+    local fetched=()
+    local failed=()
+    local skipped=()
+
+    echo -e "${BLUE}=== Fetch Phase ===${NC}"
+    echo ""
+
+    for parser_def in "${PARSERS[@]}"; do
+        # Parse 5 fields: name|repo|extensions|embedded|branch
+        IFS='|' read -r name repo extensions embedded branch <<< "$parser_def"
+
+        # Check if this language should be fetched
+        if [ ${#languages[@]} -gt 0 ]; then
+            local should_process=false
+            for lang in "${languages[@]}"; do
+                if [ "$lang" = "$name" ]; then
+                    should_process=true
+                    break
+                fi
+            done
+            if [ "$should_process" = false ]; then
+                continue
+            fi
+        fi
+
+        local clone_dir=$(get_clone_dir "$repo")
+
+        if [ -d "$clone_dir/.git" ]; then
+            skipped+=("$name")
+            CLONED_REPOS[$repo]="$clone_dir"
+        elif fetch_parser "$name" "$repo" "$branch"; then
+            fetched+=("$name")
+        else
+            failed+=("$name")
+        fi
+    done
+
+    # Summary
+    echo ""
+    echo -e "${BLUE}========================================${NC}"
+    echo -e "${BLUE}Fetch Summary${NC}"
+    echo -e "${BLUE}========================================${NC}"
+
+    if [ ${#fetched[@]} -gt 0 ]; then
+        echo -e "${GREEN}Fetched ${#fetched[@]} parser(s):${NC} ${fetched[*]}"
+    fi
+
+    if [ ${#skipped[@]} -gt 0 ]; then
+        echo -e "${YELLOW}Skipped ${#skipped[@]} existing:${NC} ${skipped[*]}"
+    fi
+
+    if [ ${#failed[@]} -gt 0 ]; then
+        echo -e "${RED}Failed ${#failed[@]} parser(s):${NC} ${failed[*]}"
+        return 1
+    fi
+
+    if [ ${#fetched[@]} -eq 0 ] && [ ${#skipped[@]} -eq 0 ] && [ ${#failed[@]} -eq 0 ]; then
+        echo "No parsers matched. Use --list to see available parsers."
+    fi
+
+    return 0
+}
+
+# Run build phase
+run_build() {
+    local languages=("$@")
     local built=()
     local failed=()
+    local missing=()
+
+    echo -e "${BLUE}=== Build Phase ===${NC}"
 
     for parser_def in "${PARSERS[@]}"; do
         IFS='|' read -r name repo extensions embedded <<< "$parser_def"
@@ -503,6 +685,14 @@ main() {
             if [ "$should_build" = false ]; then
                 continue
             fi
+        fi
+
+        # Check if repo is fetched
+        local clone_dir=$(get_clone_dir "$repo")
+        if [ ! -d "$clone_dir/.git" ]; then
+            missing+=("$name")
+            log_warning "Not fetched: $name (run 'fetch' first)"
+            continue
         fi
 
         if build_parser "$name" "$repo" "$extensions" "$embedded"; then
@@ -522,14 +712,20 @@ main() {
         echo -e "${GREEN}Built ${#built[@]} parser(s):${NC} ${built[*]}"
     fi
 
-    if [ ${#failed[@]} -gt 0 ]; then
-        echo -e "${RED}Failed ${#failed[@]} parser(s):${NC} ${failed[*]}"
-        exit 1
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo -e "${YELLOW}Missing ${#missing[@]} parser(s):${NC} ${missing[*]}"
     fi
 
-    if [ ${#built[@]} -eq 0 ] && [ ${#failed[@]} -eq 0 ]; then
+    if [ ${#failed[@]} -gt 0 ]; then
+        echo -e "${RED}Failed ${#failed[@]} parser(s):${NC} ${failed[*]}"
+        return 1
+    fi
+
+    if [ ${#built[@]} -eq 0 ] && [ ${#failed[@]} -eq 0 ] && [ ${#missing[@]} -eq 0 ]; then
         echo "No parsers built. Use --list to see available parsers."
     fi
+
+    return 0
 }
 
 main "$@"

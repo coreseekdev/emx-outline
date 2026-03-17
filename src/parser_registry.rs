@@ -10,7 +10,7 @@
 //! ├── markdown.markdown    # Extension registration: .markdown -> markdown
 //! └── markdown/
 //!     ├── parser.wasm      # Main parser
-//!     └── sub_inline_parser.wasm  # Sub parser for "inline" node type
+//!     └── inline_parser.wasm      # Sub parser for "inline" node type
 //! ```
 //!
 //! # Environment Variables
@@ -19,10 +19,10 @@
 //!
 //! # Sub Parser Naming Convention
 //!
-//! Sub parsers are named: `sub_<node_type>_parser.wasm`
-//! - `sub_` is the prefix
+//! Sub parsers are named: `<node_type>_parser.wasm`
 //! - `_parser.wasm` is the suffix
-//! - Node types with underscores use hyphens: `sub_some-type_parser.wasm`
+//! - Node types with underscores use hyphens: `some-type_parser.wasm`
+//! - Main parser is always named `parser.wasm`
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,14 +37,12 @@ const DEFAULT_PARSER_DIR: &str = "parsers";
 /// Main parser wasm file name
 const MAIN_PARSER_FILE: &str = "parser.wasm";
 
-/// Sub parser prefix
-const SUB_PARSER_PREFIX: &str = "sub_";
-
 /// Sub parser suffix
 const SUB_PARSER_SUFFIX: &str = "_parser.wasm";
 
 /// Parser registry error type
 #[derive(Debug)]
+#[allow(dead_code)]
 pub enum ParserError {
     IoError(std::io::Error),
     WasmError(tree_sitter::WasmError),
@@ -118,6 +116,7 @@ pub struct ParserRegistry {
     parsers: HashMap<String, ParserInfo>,
 }
 
+#[allow(dead_code)]
 impl ParserRegistry {
     /// Create a new parser registry
     pub fn new() -> Result<Self, ParserError> {
@@ -274,11 +273,16 @@ impl ParserRegistry {
 
     /// Parse sub parser filename to extract node type
     fn parse_sub_parser_filename(filename: &str) -> Option<String> {
-        if !filename.starts_with(SUB_PARSER_PREFIX) || !filename.ends_with(SUB_PARSER_SUFFIX) {
+        if !filename.ends_with(SUB_PARSER_SUFFIX) {
             return None;
         }
 
-        let node_type_raw = &filename[SUB_PARSER_PREFIX.len()..filename.len() - SUB_PARSER_SUFFIX.len()];
+        let node_type_raw = &filename[..filename.len() - SUB_PARSER_SUFFIX.len()];
+
+        // "parser" is the main parser, not a sub parser
+        if node_type_raw == "parser" || node_type_raw.is_empty() {
+            return None;
+        }
 
         // Convert hyphens back to underscores for node type
         // (underscores in filenames are replaced with hyphens)
@@ -416,11 +420,11 @@ mod tests {
     #[test]
     fn test_parse_sub_parser_filename() {
         assert_eq!(
-            ParserRegistry::parse_sub_parser_filename("sub_inline_parser.wasm"),
+            ParserRegistry::parse_sub_parser_filename("inline_parser.wasm"),
             Some("inline".to_string())
         );
         assert_eq!(
-            ParserRegistry::parse_sub_parser_filename("sub_some-type_parser.wasm"),
+            ParserRegistry::parse_sub_parser_filename("some-type_parser.wasm"),
             Some("some_type".to_string())
         );
         assert_eq!(ParserRegistry::parse_sub_parser_filename("parser.wasm"), None);

@@ -1,87 +1,43 @@
 //! EMX Outline - Tree-sitter based outline extraction tool
 //!
 //! Uses wasm-based tree-sitter parsers loaded via wasmtime.
+//!
+//! Usage: emx-outline <verb> <file>
+//!
+//! Examples:
+//!   emx-outline outline README.md
+//!   emx-outline symbols src/main.rs
 
+mod cli;
 mod parser_registry;
+mod query_processor;
+mod query_registry;
 
-use parser_registry::{ParserRegistry, ParserError, ParserInfo};
+use std::fs;
 
-fn main() -> Result<(), ParserError> {
-    println!("emx-outline - tree-sitter parser registry demo");
-    println!("===========================================");
+use parser_registry::ParserRegistry;
+use query_processor::QueryProcessor;
+use query_registry::QueryRegistry;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Parse command line arguments
+    let args = cli::parse_args()?;
 
     // Create parser registry
-    let mut registry = ParserRegistry::new()?;
+    let mut parser_registry = ParserRegistry::new()?;
 
-    println!("Parser path: {:?}", registry.parser_path());
+    // Create query registry
+    let mut query_registry = QueryRegistry::new(parser_registry.parser_path().to_path_buf());
 
-    // List discovered parsers
-    println!("\nDiscovered parsers:");
-    for info in registry.list_parsers() {
-        print_parser_info(info);
-    }
+    // Read source file
+    let source = fs::read_to_string(&args.file)?;
 
-    // Show extension mapping
-    println!("\nExtension mapping:");
-    for (ext, parser) in registry.extension_map() {
-        println!("  {} -> {}", ext, parser);
-    }
+    // Create query processor and process the file
+    let mut processor = QueryProcessor::new(&mut parser_registry, &mut query_registry);
+    let result = processor.process_file(&args.file, &args.verb, &source)?;
 
-    // Try to load markdown parser - clone the name to avoid borrow issues
-    if let Some(parser_name) = registry.get_parser_for_extension(".md") {
-        let parser_name = parser_name.clone();
-        println!("\nLoading parser for .md: {}", parser_name);
-
-        let mut parser = registry.create_parser(&parser_name)?;
-
-        // Parse sample markdown
-        let source = r#"
-# Hello World
-
-This is a **markdown** document.
-
-## Features
-
-- Item 1
-- Item 2
-"#;
-
-        let tree = parser.parse(source, None).ok_or_else(|| {
-            ParserError::ParserNotFound("Failed to parse".to_string())
-        })?;
-
-        println!("\n=== Parse Tree ===");
-        print_node(&tree.root_node(), source, 0);
-    } else {
-        println!("\nNo parser registered for .md extension");
-    }
+    // Output JSON
+    println!("{}", serde_json::to_string_pretty(&result)?);
 
     Ok(())
-}
-
-fn print_parser_info(info: &ParserInfo) {
-    println!("- {}:", info.name);
-    println!("  Extensions: {:?}", info.extensions);
-    println!("  Sub parsers: {:?}", info.sub_parsers.keys().collect::<Vec<_>>());
-    println!("  Path: {:?}", info.path);
-}
-
-fn print_node(node: &tree_sitter::Node, source: &str, indent: usize) {
-    let indent_str = "  ".repeat(indent);
-    let kind = node.kind();
-    let start = node.start_position();
-    let end = node.end_position();
-
-    if node.is_named() {
-        println!("{}{} [{},{}]-[{},{}]", indent_str, kind, start.row, start.column, end.row, end.column);
-
-        let mut cursor = node.walk();
-        let mut children = node.children(&mut cursor);
-        while let Some(child) = children.next() {
-            print_node(&child, source, indent + 1);
-        }
-    } else {
-        let text = node.utf8_text(source.as_bytes()).unwrap_or("?");
-        println!("{}{} '{}' [{},{}]", indent_str, kind, text, start.row, start.column);
-    }
 }
