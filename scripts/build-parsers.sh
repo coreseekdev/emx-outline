@@ -92,21 +92,21 @@ PARSERS=(
     "groovy|https://github.com/tree-sitter-grammars/tree-sitter-groovy|.groovy,.gradle|"
 )
 
-# Helper functions
+# Helper functions (output to stderr to avoid capture)
 log_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
+    echo -e "${BLUE}[INFO]${NC} $1" >&2
 }
 
 log_success() {
-    echo -e "${GREEN}[OK]${NC} $1"
+    echo -e "${GREEN}[OK]${NC} $1" >&2
 }
 
 log_warning() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+    echo -e "${YELLOW}[WARN]${NC} $1" >&2
 }
 
 log_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
+    echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
 # Clone or update a repository
@@ -133,10 +133,57 @@ clone_repo() {
     return 0
 }
 
+# Find grammar directory (some repos have grammar.js in subdirectories)
+find_grammar_dir() {
+    local base_dir=$1
+    local name=$2
+
+    # Check for grammar.js in base directory
+    if [ -f "$base_dir/grammar.js" ]; then
+        echo "$base_dir"
+        return 0
+    fi
+
+    # Check for grammars/<name>/grammar.js pattern (e.g., ocaml repo)
+    local sub_dir="$base_dir/grammars/$name"
+    if [ -f "$sub_dir/grammar.js" ]; then
+        echo "$sub_dir"
+        return 0
+    fi
+
+    # Check for tree-sitter-<name>/grammar.js pattern (e.g., markdown)
+    sub_dir="$base_dir/tree-sitter-$name"
+    if [ -f "$sub_dir/grammar.js" ]; then
+        echo "$sub_dir"
+        return 0
+    fi
+
+    # Check for <name>/grammar.js pattern
+    sub_dir="$base_dir/$name"
+    if [ -f "$sub_dir/grammar.js" ]; then
+        echo "$sub_dir"
+        return 0
+    fi
+
+    # Fallback: search for any grammar.js
+    local found=$(find "$base_dir" -name "grammar.js" -type f | head -1)
+    if [ -n "$found" ]; then
+        dirname "$found"
+        return 0
+    fi
+
+    echo "$base_dir"
+    return 0
+}
+
 # Build WASM parser
 build_wasm() {
-    local grammar_dir=$1
+    local base_dir=$1
     local name=$2
+
+    # Find the actual grammar directory
+    local grammar_dir
+    grammar_dir=$(find_grammar_dir "$base_dir" "$name")
 
     log_info "Building WASM for $name in $grammar_dir"
 
@@ -183,11 +230,21 @@ build_sub_parser() {
 
     log_info "Building sub-parser '$sub' for $name"
 
-    # Common sub-parser directory patterns
+    # Convert underscores to hyphens for directory matching
+    local sub_hyphen=$(echo "$sub" | tr '_' '-')
+
+    # Extract the sub name part (e.g., "interface" from "ocaml_interface")
+    local sub_name=$(echo "$sub" | sed 's/.*_//')
+
+    # Common sub-parser directory patterns (in order of preference)
     local sub_dirs=(
-        "$grammar_dir/$sub"
-        "$grammar_dir/tree-sitter-$sub"
-        "$grammar_dir/bindings/rust/$sub"
+        "$grammar_dir/grammars/$sub_name"              # grammars/interface (ocaml)
+        "$grammar_dir/grammars/$sub_hyphen"            # grammars/ocaml-interface
+        "$grammar_dir/tree-sitter-$name-$sub_hyphen"   # tree-sitter-markdown-inline
+        "$grammar_dir/tree-sitter-$sub_hyphen"         # tree-sitter-tsx
+        "$grammar_dir/$sub_name"                       # inline/
+        "$grammar_dir/$sub"                            # ocaml_interface/
+        "$grammar_dir/bindings/rust/$sub"              # bindings/rust/tsx
     )
 
     local sub_dir=""
@@ -197,6 +254,14 @@ build_sub_parser() {
             break
         fi
     done
+
+    # Fallback: search for grammar.js with sub name in path
+    if [ -z "$sub_dir" ]; then
+        local found=$(find "$grammar_dir" -path "*$sub_name*" -name "grammar.js" -type f | head -1)
+        if [ -n "$found" ]; then
+            sub_dir=$(dirname "$found")
+        fi
+    fi
 
     if [ -z "$sub_dir" ]; then
         log_error "Sub-parser directory not found for '$sub' in $grammar_dir"
