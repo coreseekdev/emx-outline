@@ -33,17 +33,28 @@ YELLOW='\033[1;33m'
 BLUE='\033[1;34m'
 NC='\033[0m'
 
-# Parser definitions: name|repo|extensions|sub_parsers
-# Format: "name|repo_url|ext1,ext2,...|sub1,sub2,..."
-# Sub-parsers are comma-separated (e.g., markdown has "inline" sub-parser)
+# Parser definitions:
+# Format: "name|repo_url|extensions|>embedded_sub_parsers"
+#
+# - name: Language name (used as output directory)
+# - repo_url: GitHub repository URL (same URL = shared clone)
+# - extensions: Comma-separated file extensions
+# - embedded_sub_parsers: ">" prefix = embedded parser for text blocks
+#
+# Examples:
+#   "python|https://github.com/tree-sitter/tree-sitter-python|.py|"           # Simple
+#   "markdown|https://github.com/tree-sitter-grammars/tree-sitter-markdown|.md|>inline"  # With embedded
+#   "typescript|https://github.com/tree-sitter/tree-sitter-typescript|.ts|"   # Multi-lang repo
+#   "tsx|https://github.com/tree-sitter/tree-sitter-typescript|.tsx|"         # Shares clone with typescript
 
 declare -a PARSERS
 
 PARSERS=(
     # P0 - Core Languages
-    "markdown|https://github.com/tree-sitter-grammars/tree-sitter-markdown|.md,.markdown|inline"
+    "markdown|https://github.com/tree-sitter-grammars/tree-sitter-markdown|.md,.markdown|>inline"
     "javascript|https://github.com/tree-sitter/tree-sitter-javascript|.js,.jsx|"
-    "typescript|https://github.com/tree-sitter/tree-sitter-typescript|.ts,.tsx|tsx"
+    "typescript|https://github.com/tree-sitter/tree-sitter-typescript|.ts|"
+    "tsx|https://github.com/tree-sitter/tree-sitter-typescript|.tsx|"
     "python|https://github.com/tree-sitter/tree-sitter-python|.py,.py3,.pyw|"
     "json|https://github.com/tree-sitter/tree-sitter-json|.json|"
 
@@ -72,11 +83,12 @@ PARSERS=(
     "toml|https://github.com/tree-sitter-grammars/tree-sitter-toml|.toml|"
     "hcl|https://github.com/tree-sitter-grammars/tree-sitter-hcl|.tf,.hcl|"
 
-    # Other Official Parsers
-    "ocaml|https://github.com/tree-sitter/tree-sitter-ocaml|.ml,.mli|ocaml_interface"
-    "elixir|https://github.com/tree-sitter-grammars/tree-sitter-elixir|.ex,.exs|"
+    # Multi-parser repos (independent languages sharing same repo)
+    "ocaml|https://github.com/tree-sitter/tree-sitter-ocaml|.ml|"
+    "ocaml_interface|https://github.com/tree-sitter/tree-sitter-ocaml|.mli|"
 
-    # Community Parsers
+    # Other Languages
+    "elixir|https://github.com/tree-sitter-grammars/tree-sitter-elixir|.ex,.exs|"
     "dockerfile|https://github.com/tree-sitter-grammars/tree-sitter-dockerfile|Dockerfile,dockerfile|"
     "make|https://github.com/tree-sitter-grammars/tree-sitter-make|Makefile,makefile,mk|"
     "cmake|https://github.com/tree-sitter-grammars/tree-sitter-cmake|.cmake|"
@@ -91,6 +103,9 @@ PARSERS=(
     "zig|https://github.com/tree-sitter-grammars/tree-sitter-zig|.zig|"
     "groovy|https://github.com/tree-sitter-grammars/tree-sitter-groovy|.groovy,.gradle|"
 )
+
+# Track cloned repos to avoid duplicate clones
+declare -A CLONED_REPOS
 
 # Helper functions (output to stderr to avoid capture)
 log_info() {
@@ -109,27 +124,42 @@ log_error() {
     echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
-# Clone or update a repository
-clone_repo() {
-    local repo=$1
-    local build_dir=$2
+# Get unique clone directory for a repo URL
+get_clone_dir() {
+    local repo_url=$1
+    # Extract repo name from URL
+    local repo_name=$(basename "$repo_url" | sed 's/.git$//')
+    echo "$BUILD_DIR/$repo_name"
+}
 
-    if [ -d "$build_dir/.git" ]; then
-        log_info "Updating existing repository: $build_dir"
-        (cd "$build_dir" && git pull --depth 1) || {
+# Clone or update a repository (tracks already cloned repos)
+clone_repo() {
+    local repo_url=$1
+    local clone_dir=$(get_clone_dir "$repo_url")
+
+    # Check if already cloned in this session
+    if [ -n "${CLONED_REPOS[$repo_url]}" ]; then
+        log_info "Using cached clone: $clone_dir"
+        return 0
+    fi
+
+    if [ -d "$clone_dir/.git" ]; then
+        log_info "Updating existing repository: $clone_dir"
+        (cd "$clone_dir" && git pull --depth 1) || {
             log_warning "Pull failed, re-cloning..."
-            rm -rf "$build_dir"
+            rm -rf "$clone_dir"
         }
     fi
 
-    if [ ! -d "$build_dir" ]; then
-        log_info "Cloning $repo to $build_dir"
-        git clone --depth 1 "$repo" "$build_dir" || {
-            log_error "Failed to clone $repo"
+    if [ ! -d "$clone_dir" ]; then
+        log_info "Cloning $repo_url to $clone_dir"
+        git clone --depth 1 "$repo_url" "$clone_dir" || {
+            log_error "Failed to clone $repo_url"
             return 1
         }
     fi
 
+    CLONED_REPOS[$repo_url]="$clone_dir"
     return 0
 }
 
@@ -222,29 +252,22 @@ build_wasm() {
     return 0
 }
 
-# Build sub-parser (for languages like markdown with inline parser)
-build_sub_parser() {
-    local grammar_dir=$1
+# Build embedded sub-parser (e.g., markdown inline)
+build_embedded_parser() {
+    local clone_dir=$1
     local name=$2
-    local sub=$3
+    local embedded=$3
 
-    log_info "Building sub-parser '$sub' for $name"
+    log_info "Building embedded parser '$embedded' for $name"
 
     # Convert underscores to hyphens for directory matching
-    local sub_hyphen=$(echo "$sub" | tr '_' '-')
+    local embedded_hyphen=$(echo "$embedded" | tr '_' '-')
 
-    # Extract the sub name part (e.g., "interface" from "ocaml_interface")
-    local sub_name=$(echo "$sub" | sed 's/.*_//')
-
-    # Common sub-parser directory patterns (in order of preference)
+    # Common embedded parser directory patterns
     local sub_dirs=(
-        "$grammar_dir/grammars/$sub_name"              # grammars/interface (ocaml)
-        "$grammar_dir/grammars/$sub_hyphen"            # grammars/ocaml-interface
-        "$grammar_dir/tree-sitter-$name-$sub_hyphen"   # tree-sitter-markdown-inline
-        "$grammar_dir/tree-sitter-$sub_hyphen"         # tree-sitter-tsx
-        "$grammar_dir/$sub_name"                       # inline/
-        "$grammar_dir/$sub"                            # ocaml_interface/
-        "$grammar_dir/bindings/rust/$sub"              # bindings/rust/tsx
+        "$clone_dir/tree-sitter-$name-$embedded_hyphen"   # tree-sitter-markdown-inline
+        "$clone_dir/$embedded"                            # inline/
+        "$clone_dir/grammars/$embedded_hyphen"            # grammars/inline
     )
 
     local sub_dir=""
@@ -255,20 +278,20 @@ build_sub_parser() {
         fi
     done
 
-    # Fallback: search for grammar.js with sub name in path
+    # Fallback: search for grammar.js with embedded name in path
     if [ -z "$sub_dir" ]; then
-        local found=$(find "$grammar_dir" -path "*$sub_name*" -name "grammar.js" -type f | head -1)
+        local found=$(find "$clone_dir" -path "*$embedded_hyphen*" -name "grammar.js" -type f | head -1)
         if [ -n "$found" ]; then
             sub_dir=$(dirname "$found")
         fi
     fi
 
     if [ -z "$sub_dir" ]; then
-        log_error "Sub-parser directory not found for '$sub' in $grammar_dir"
+        log_error "Embedded parser directory not found for '$embedded' in $clone_dir"
         return 1
     fi
 
-    log_info "Sub-parser directory: $sub_dir"
+    log_info "Embedded parser directory: $sub_dir"
 
     # Set WASI SDK environment if available
     if [ -d "$WASI_SDK_PATH" ]; then
@@ -276,7 +299,7 @@ build_sub_parser() {
     fi
 
     (cd "$sub_dir" && tree-sitter build --wasm) || {
-        log_error "tree-sitter build --wasm failed for sub-parser '$sub'"
+        log_error "tree-sitter build --wasm failed for embedded parser '$embedded'"
         return 1
     }
 
@@ -294,7 +317,7 @@ build_sub_parser() {
     fi
 
     if [ -z "$wasm_file" ]; then
-        log_error "No WASM file generated for sub-parser '$sub'"
+        log_error "No WASM file generated for embedded parser '$embedded'"
         return 1
     fi
 
@@ -322,11 +345,11 @@ create_extension_files() {
 # Build a single parser
 build_parser() {
     local name=$1
-    local repo=$2
+    local repo_url=$2
     local extensions=$3
-    local sub_parsers=$4
+    local embedded_parsers=$4
 
-    local build_dir="$BUILD_DIR/$name"
+    local clone_dir=$(get_clone_dir "$repo_url")
     local output_dir="$OUTPUT_DIR/$name"
 
     echo ""
@@ -334,12 +357,12 @@ build_parser() {
     echo -e "${BLUE}Building parser: $name${NC}"
     echo -e "${BLUE}========================================${NC}"
 
-    # Step 1: Clone repository
-    clone_repo "$repo" "$build_dir" || return 1
+    # Step 1: Clone repository (shared if same URL)
+    clone_repo "$repo_url" || return 1
 
     # Step 2: Build main parser
     local wasm_file
-    wasm_file=$(build_wasm "$build_dir" "$name") || return 1
+    wasm_file=$(build_wasm "$clone_dir" "$name") || return 1
 
     # Create output directory
     mkdir -p "$output_dir"
@@ -348,19 +371,20 @@ build_parser() {
     cp "$wasm_file" "$output_dir/parser.wasm"
     log_success "Main parser: $output_dir/parser.wasm"
 
-    # Step 3: Build sub-parsers (e.g., markdown inline, typescript tsx)
-    if [ -n "$sub_parsers" ]; then
-        local sub_list=$(echo "$sub_parsers" | tr ',' ' ')
-        for sub in $sub_list; do
-            local sub_wasm_file
-            sub_wasm_file=$(build_sub_parser "$build_dir" "$name" "$sub") || {
-                log_warning "Sub-parser '$sub' failed, continuing..."
+    # Step 3: Build embedded parsers (if any, marked with >)
+    if [ -n "$embedded_parsers" ]; then
+        # Remove > prefix and split by comma
+        local embedded_list=$(echo "$embedded_parsers" | sed 's/^>//' | tr ',' ' ')
+        for embedded in $embedded_list; do
+            local embedded_wasm_file
+            embedded_wasm_file=$(build_embedded_parser "$clone_dir" "$name" "$embedded") || {
+                log_warning "Embedded parser '$embedded' failed, continuing..."
                 continue
             }
 
-            local sub_output="$output_dir/${sub}_parser.wasm"
-            cp "$sub_wasm_file" "$sub_output"
-            log_success "Sub parser: $sub_output"
+            local embedded_output="$output_dir/${embedded}_parser.wasm"
+            cp "$embedded_wasm_file" "$embedded_output"
+            log_success "Embedded parser: $embedded_output"
         done
     fi
 
@@ -375,9 +399,11 @@ build_parser() {
 list_parsers() {
     echo "Available parsers:"
     echo ""
+    printf "  %-20s %-30s %s\n" "NAME" "EXTENSIONS" "EMBEDDED"
+    echo "  ------------------------------------------------------------------------"
     for parser_def in "${PARSERS[@]}"; do
-        IFS='|' read -r name repo extensions sub_parsers <<< "$parser_def"
-        printf "  %-15s %s\n" "$name" "$extensions"
+        IFS='|' read -r name repo extensions embedded <<< "$parser_def"
+        printf "  %-20s %-30s %s\n" "$name" "$extensions" "$embedded"
     done
 }
 
@@ -431,6 +457,8 @@ main() {
                 echo "  $0 markdown              # Build markdown parser only"
                 echo "  $0 -l python,javascript  # Build specific parsers"
                 echo ""
+                echo "Note: Parsers with same repo URL share a single clone."
+                echo ""
                 list_parsers
                 exit 0
                 ;;
@@ -461,7 +489,7 @@ main() {
     local failed=()
 
     for parser_def in "${PARSERS[@]}"; do
-        IFS='|' read -r name repo extensions sub_parsers <<< "$parser_def"
+        IFS='|' read -r name repo extensions embedded <<< "$parser_def"
 
         # Check if this language should be built
         if [ ${#languages[@]} -gt 0 ]; then
@@ -477,7 +505,7 @@ main() {
             fi
         fi
 
-        if build_parser "$name" "$repo" "$extensions" "$sub_parsers"; then
+        if build_parser "$name" "$repo" "$extensions" "$embedded"; then
             built+=("$name")
         else
             failed+=("$name")
